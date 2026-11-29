@@ -27,11 +27,13 @@ delete process.env.NOX_EMBED_API_KEY;
 const NOW = Date.parse("2026-09-28T12:00:00Z");
 const QUESTION = "when was the zebra migration";
 
-let getDb: any, closeDb: any, search: any, buildFtsOrQuery: any, ftsOrFallbackEnabled: any;
+let getDb: any, closeDb: any, search: any, buildFtsOrQuery: any, ftsOrFallbackEnabled: any, hybridFtsQueryMode: any;
+let expansionEnvEnabled: any, isExpansionEnabled: any;
 
 before(async () => {
   ({ getDb, closeDb } = await import("../db.js"));
-  ({ search, buildFtsOrQuery, ftsOrFallbackEnabled } = await import("../search.js"));
+  ({ search, buildFtsOrQuery, ftsOrFallbackEnabled, hybridFtsQueryMode } = await import("../search.js"));
+  ({ expansionEnvEnabled, isExpansionEnabled } = await import("../search-expansion.js"));
   const db = getDb();
   const ins = db.prepare(
     `INSERT INTO chunks (source_file, chunk_type, chunk_text, source_date, created_at, updated_at)
@@ -166,4 +168,52 @@ test("(6) the temporal filter is honoured on the OR branch", () => {
   assert.deepEqual(files(search(q, 10, false, since)), ["quokka-new.md"]);
   const asOf = parseTemporalFilter({ asOf: "2026-02-01" }, NOW);
   assert.deepEqual(files(search(q, 10, false, asOf)), ["quokka-old.md"]);
+});
+
+// ---- 3.11.3: hybrid search queries its FTS leg with OR; query expansion off by default ----
+
+test("hybridFtsQueryMode: OR by default, AND only on explicit rollback", () => {
+  assert.equal(hybridFtsQueryMode({}), "or");
+  assert.equal(hybridFtsQueryMode({ NOX_HYBRID_FTS_QUERY: "or" }), "or");
+  assert.equal(hybridFtsQueryMode({ NOX_HYBRID_FTS_QUERY: " AND " }), "and");
+  assert.equal(hybridFtsQueryMode({ NOX_HYBRID_FTS_QUERY: "whatever" }), "or");
+});
+
+test("search(…, {ftsQuery: 'or'}): finds the chunk even WITH an embedding key (no AND attempt)", () => {
+  process.env.GEMINI_API_KEY = "k"; // AND path would return nothing and the fallback is off with a key
+  assert.deepEqual(search(QUESTION, 5, false).map((r: any) => r.source_file), []);
+  const or = search(QUESTION, 5, false, undefined, { ftsQuery: "or" }).map((r: any) => r.source_file);
+  assert.deepEqual(or, ["zebra.md"]);
+});
+
+test("search(…, {ftsQuery: 'or'}): OR semantics even when AND would have matched", () => {
+  process.env.GEMINI_API_KEY = "k";
+  const and = search("aardvark tunnel", 5, false).map((r: any) => r.source_file).sort();
+  assert.deepEqual(and, ["fig.md"]);
+  const or = search("aardvark tunnel", 5, false, undefined, { ftsQuery: "or" }).map((r: any) => r.source_file).sort();
+  assert.deepEqual(or, ["fig.md", "fig2.md"]);
+});
+
+test("search(…, {ftsQuery: 'or'}) with only stopwords falls back to the sanitized query", () => {
+  assert.doesNotThrow(() => search("what is the", 5, false, undefined, { ftsQuery: "or" }));
+});
+
+test("query expansion: off unless NOX_QUERY_EXPANSION is on; the meta row stays a kill switch", () => {
+  const saved = process.env.NOX_QUERY_EXPANSION;
+  try {
+    assert.equal(expansionEnvEnabled({}), false);
+    assert.equal(expansionEnvEnabled({ NOX_QUERY_EXPANSION: "on" }), true);
+    assert.equal(expansionEnvEnabled({ NOX_QUERY_EXPANSION: "1" }), true);
+    assert.equal(expansionEnvEnabled({ NOX_QUERY_EXPANSION: "off" }), false);
+    const db = getDb();
+    db.prepare("INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES ('expansion_enabled', 'true', datetime('now'))").run();
+    delete process.env.NOX_QUERY_EXPANSION;
+    assert.equal(isExpansionEnabled(), false, "seeded 'true' row must not turn expansion on");
+    process.env.NOX_QUERY_EXPANSION = "on";
+    assert.equal(isExpansionEnabled(), true);
+    db.prepare("UPDATE meta SET value = 'false' WHERE key = 'expansion_enabled'").run();
+    assert.equal(isExpansionEnabled(), false, "meta 'false' still switches it off");
+  } finally {
+    if (saved === undefined) delete process.env.NOX_QUERY_EXPANSION; else process.env.NOX_QUERY_EXPANSION = saved;
+  }
 });
