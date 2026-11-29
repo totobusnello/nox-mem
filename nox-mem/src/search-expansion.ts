@@ -33,10 +33,24 @@ export interface ExpansionResult {
 }
 
 /**
- * Lê config `expansion_enabled` da tabela meta. Default = true (plano Fase 1.6).
- * Toggle sem redeploy: UPDATE meta SET value='false' WHERE key='expansion_enabled';
+ * Query expansion is OFF by default since 3.11.3. Each variant is fused as one more FTS batch with
+ * the same RRF weight as the single semantic batch, so with three variants the lexical side
+ * outweighs the semantic one three to one; on the IP&M revision benchmark (LoCoMo + LongMemEval,
+ * 2,482 queries) that cost 0.077 nDCG@10 on LoCoMo once the FTS leg queried with OR (memoria-nox,
+ * protocol v2 §11, rounds 2 and 3). Opt in with NOX_QUERY_EXPANSION=on.
+ */
+export function expansionEnvEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = (env.NOX_QUERY_EXPANSION ?? "off").trim().toLowerCase();
+  return v === "on" || v === "1" || v === "true";
+}
+
+/**
+ * True only when NOX_QUERY_EXPANSION is on AND the `expansion_enabled` row of the meta table does
+ * not switch it off (the row stays a kill switch: UPDATE meta SET value='false' WHERE key='expansion_enabled').
+ * db.ts seeds that row as 'true' in every database, so it cannot carry the default by itself.
  */
 export function isExpansionEnabled(): boolean {
+  if (!expansionEnvEnabled()) return false;
   try {
     const db = getDb();
     const row = db.prepare("SELECT value FROM meta WHERE key = 'expansion_enabled'").get() as { value: string } | undefined;

@@ -465,11 +465,30 @@ export function buildFtsOrQuery(sanitized: string): string | null {
   return terms.length > 0 ? terms.join(" OR ") : null;
 }
 
+/**
+ * How searchHybrid queries its FTS leg. "or" (default since 3.11.3): the OR expression of the
+ * content terms (buildFtsOrQuery). "and": the sanitized question as is, which FTS5 ANDs, so every
+ * word of a natural-language question, fillers included, must occur in the chunk (3.11.2
+ * behaviour). With AND the FTS leg returned chunks the semantic leg almost never returned: on the
+ * IP&M revision benchmark 2,423 of 2,482 fused top results came from one list only, and the
+ * hybrid search was in effect semantic-only (memoria-nox, protocol v2 §11). Rollback:
+ * NOX_HYBRID_FTS_QUERY=and.
+ */
+export function hybridFtsQueryMode(env: NodeJS.ProcessEnv = process.env): "or" | "and" {
+  return (env.NOX_HYBRID_FTS_QUERY ?? "or").trim().toLowerCase() === "and" ? "and" : "or";
+}
+
+export interface FtsSearchOptions {
+  /** "or": query FTS5 with buildFtsOrQuery() directly (no AND attempt). Default: AND, then the OR fallback rule. */
+  ftsQuery?: "and" | "or";
+}
+
 export function search(
   query: string,
   limit: number = 5,
   trackAccess: boolean = true,
   filter?: TemporalFilter,
+  opts: FtsSearchOptions = {},
 ): SearchResult[] {
   const db = getDb();
   const sanitized = query.replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
@@ -497,15 +516,16 @@ export function search(
     `).all(match, ...(temporal?.params ?? [])) as FtsRow[];
 
   let rows: FtsRow[];
+  const orFirst = opts.ftsQuery === "or" ? buildFtsOrQuery(sanitized) : null;
   try {
-    rows = runFts(sanitized);
+    rows = runFts(orFirst ?? sanitized);
   } catch {
     return [];
   }
 
   // OR fallback: only when the AND query found nothing, so an existing result
   // set is never reordered or extended. Same temporal fragment and params.
-  if (rows.length === 0 && ftsOrFallbackEnabled()) {
+  if (rows.length === 0 && !orFirst && ftsOrFallbackEnabled()) {
     const orQuery = buildFtsOrQuery(sanitized);
     if (orQuery) {
       try {
@@ -777,7 +797,8 @@ export async function searchHybrid(
   // Kick off original-query searches IMMEDIATELY and expansion in parallel.
   // Total time = max(expansion + variantFTS, originalFTS+semantic) — does not block
   // the original search behind a 500-1500ms Gemini call.
-  const originalFtsPromise = Promise.resolve(search(query.trim(), perVariantLimit, trackAccess, filter));
+  const ftsOpts: FtsSearchOptions = { ftsQuery: hybridFtsQueryMode() };
+  const originalFtsPromise = Promise.resolve(search(query.trim(), perVariantLimit, trackAccess, filter, ftsOpts));
   const semPromise = searchSemantic(query.trim(), perVariantLimit * 2, trackAccess, filter);
   const expansionPromise = expandQuery(query);
 
@@ -785,7 +806,7 @@ export async function searchHybrid(
   const variants = expansion.variants;
 
   // Variants (excluding the original, which is already running) → FTS only.
-  const extraVariantFtsPromises = variants.slice(1).map((v) => Promise.resolve(search(v, perVariantLimit, trackAccess, filter)));
+  const extraVariantFtsPromises = variants.slice(1).map((v) => Promise.resolve(search(v, perVariantLimit, trackAccess, filter, ftsOpts)));
 
   const allBatches = await Promise.all([
     originalFtsPromise,

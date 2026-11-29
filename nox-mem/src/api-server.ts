@@ -24,6 +24,7 @@ import { handleBrief } from "./api/brief.js";
 import { parseTemporalFilter, TemporalParseError, type TemporalFilter } from "./lib/dates.js";
 import { handleIngestEvent } from "./api/ingest-event.js";
 import { resolveApiPort } from "./lib/api-port.js";
+import { expansionEnvEnabled } from "./search-expansion.js";
 import {
   handleObsHealth,
   handleObsRecentOps,
@@ -205,7 +206,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
             avg_results: Math.round(agg.avg_r * 100) / 100,
             semantic_ratio: Math.round(agg.sem_ratio * 1000) / 1000,
             p95_latency_ms: p95,
-            expansion_enabled: !cfg || (cfg.value !== "false" && cfg.value !== "0"),
+            expansion_enabled: expansionEnvEnabled() && (!cfg || (cfg.value !== "false" && cfg.value !== "0")),
             skip_reasons: Object.fromEntries(reasons.map((r) => [r.r, r.c])),
           };
         } catch {}
