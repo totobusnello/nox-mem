@@ -26,6 +26,8 @@
  * This staged copy is the patch shipped via Wave A boost-stack-wiring.
  */
 
+import { DEFAULT_RETENTION_DAYS, getRetentionForType } from "./retention.js";
+
 // ─── Mode helpers ─────────────────────────────────────────────────────────────
 
 export type SalienceMode = "shadow" | "active" | "off";
@@ -42,19 +44,11 @@ export function getSalienceMode(): SalienceMode {
 // fresh today = 1.0; ancient (10× retention_days) ≈ 0.001.
 // retention_days defaults follow the V8 typed-retention table (see CLAUDE.md).
 
-const DEFAULT_RETENTION_BY_TYPE: Record<string, number> = {
-  feedback: 0,          // never-decay (treated as retention=Infinity → recency=1.0)
-  person: 0,            // never-decay
-  lesson: 180,
-  decision: 365,
-  project: 365,
-  team: 120,
-  daily: 90,
-  pending: 30,
-  graph_node: 60,
-};
-const FALLBACK_RETENTION = 90;
-
+// The type defaults come from retention.ts, the one canonical table. Until 3.11.3 this file kept
+// its own copy, which lacked `distilled` (never-decay by DECISIONS 2026-10-27 #3) and `digest`
+// (180 d): a distilled chunk, written with retention_days = NULL, decayed over the 90-day
+// fallback here while the rest of the package treated it as never-decaying.
+// A null in the canonical table (never-decay) maps to 0, the never-decay value of recencyComponent.
 export function resolveRetentionDays(
   retention_days: number | null | undefined,
   chunk_type: string | null | undefined,
@@ -62,10 +56,8 @@ export function resolveRetentionDays(
   if (retention_days !== null && retention_days !== undefined && Number.isFinite(retention_days)) {
     return retention_days;
   }
-  if (chunk_type && chunk_type in DEFAULT_RETENTION_BY_TYPE) {
-    return DEFAULT_RETENTION_BY_TYPE[chunk_type]!;
-  }
-  return FALLBACK_RETENTION;
+  if (!chunk_type) return DEFAULT_RETENTION_DAYS;
+  return getRetentionForType(chunk_type) ?? 0;
 }
 
 export function recencyComponent(
