@@ -25,15 +25,6 @@
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/stat-latency-dark.svg"><img src="assets/readme/stat-latency-light.svg" alt="529 ms p50 hybrid search latency in production" height="64"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/stat-footprint-dark.svg"><img src="assets/readme/stat-footprint-light.svg" alt="399 MB resident, one process" height="64"></picture>
-  <br>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/stat-scale-dark.svg"><img src="assets/readme/stat-scale-light.svg" alt="69k chunks in one SQLite file, measured in production" height="64"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/stat-opex-dark.svg"><img src="assets/readme/stat-opex-light.svg" alt="under $11/mo all-in" height="64"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/stat-tests-dark.svg"><img src="assets/readme/stat-tests-light.svg" alt="663 tests: 659 passing, 4 skipped, 0 failing" height="64"></picture>
-</p>
-
-<p align="center">
   <a href="#%EF%B8%8F-how-it-works">🏗️ How it works</a> &middot;
   <a href="#-install">🚀 Install</a> &middot;
   <a href="#-step-by-step--for-humans">👤 Humans</a> &middot;
@@ -45,9 +36,9 @@
 Long-term memory engine that any agent (OpenClaw, Hermes, Claude Code, custom) can use to *remember decisions, search past context, and never ask "where were we?" again.* The engine lives in [`nox-mem/`](./nox-mem) and ships with **no data** — your memory starts empty.
 
 <p align="center">
-  <img alt="nox-mem CLI: install, hybrid search, reflect with cited sources, HTTP API" src="assets/readme/demo.gif" width="820">
+  <img alt="nox-mem 3.11.3 in a terminal: version, hybrid search, answer with a citation, HTTP health" src="assets/readme/demo.gif" width="820">
   <br>
-  <sub>Real terminal — <code>stats</code> · hybrid <code>search</code> · <code>reflect</code> (RAG with cited sources) · HTTP API for agents.</sub>
+  <sub>Real terminal, nox-mem 3.11.3 — hybrid <code>search</code> · <code>answer</code> with a citation · HTTP API for agents. Recorded by <a href="https://github.com/totobusnello/memoria-nox/tree/main/assets/readme/demo"><code>record.sh</code></a>.</sub>
 </p>
 
 ---
@@ -57,7 +48,7 @@ Long-term memory engine that any agent (OpenClaw, Hermes, Claude Code, custom) c
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/architecture-dark.svg">
-    <img alt="Hybrid retrieval architecture: ingest → SQLite store (chunks + FTS5 + sqlite-vec + KG) → parallel BM25 ∥ semantic → RRF fusion → salience rank → answer" src="assets/readme/architecture-light.svg" width="900">
+    <img alt="Hybrid retrieval architecture: ingest → SQLite store (chunks + FTS5 + sqlite-vec + KG) → parallel BM25 ∥ semantic → boosts and salience on each list → RRF fusion → answer" src="assets/readme/architecture-light.svg" width="900">
   </picture>
 </p>
 
@@ -65,11 +56,11 @@ Long-term memory engine that any agent (OpenClaw, Hermes, Claude Code, custom) c
 
 1. **Ingest** — router auto-detects entity files (`compiled` / `frontmatter` / `timeline` sections), plain markdown, or graphify input. A privacy filter applies redaction patterns before anything is stored.
 2. **Store** — chunks land in SQLite with an FTS5 index plus a 3072-d Gemini vector via `sqlite-vec`. Each chunk carries a typed retention window (`feedback`/`person`/`distilled` none, `lesson` 180d, `decision`/`project` 365d, default 90d), used only as the recency half-life in the salience score (`NOX_SALIENCE_MODE`, `shadow` by default); nothing is deleted by age.
-3. **Retrieve** — the query runs in parallel through FTS5 BM25 and Gemini semantic; **RRF fusion (k=60)** merges them. (Language-aware RRF weights were measured in the research harness and are not in this package.)
-4. **Rank** — a section boost for entity files, plus a **salience** score (weighted sum: importance 0.55, recency 0.15, pain 0.10, access 0.20) that is computed in `shadow` mode by default and only changes the order with `NOX_SALIENCE_MODE=active`. Dates act as hard filters (`--as-of`, `--changed-since`), not as a boost. *Shadow discipline:* ranking changes run in shadow for 7 days before they touch a live query.
+3. **Retrieve** — the query runs in parallel through FTS5 BM25 (any content word of the question, since 3.11.3) and Gemini semantic.
+4. **Rank** — boosts act on each list before fusion: a section boost for entity files, source type and tier, plus a **salience** score (weighted sum: importance 0.55, recency 0.15, pain 0.10, access 0.20) that is computed in `shadow` mode by default and only changes the order with `NOX_SALIENCE_MODE=active`. Then **RRF fusion (k=60)** merges the lists. Dates act as hard filters (`--as-of`, `--changed-since`), not as a boost. (Language-aware RRF weights were measured in the research harness and are not in this package.)
 5. **Answer** — CLI, MCP, and HTTP surfaces with citation footers and an anti-hallucination guard.
 
-Copy the SQLite file, you copy the memory. Switch the embedding provider, the store doesn't care.
+Back up the SQLite file and you have the memory: `sqlite3 ~/.nox-mem/nox.db ".backup copy.db"` (the store runs in WAL mode, so a plain `cp` is safe only when nothing is writing). Switching the embedding provider means re-embedding the store (see [Multi-provider](#-multi-provider)).
 
 ---
 
@@ -230,23 +221,26 @@ If `NOX_API_TOKEN` is set, send `Authorization: Bearer <token>`.
 
 ## 📊 The numbers
 
-Every number below is from the nox-mem technical report ([doi:10.5281/zenodo.23147633](https://doi.org/10.5281/zenodo.23147633)) and was measured with the research harness in [`memoria-nox`](https://github.com/totobusnello/memoria-nox), not with this package on its own (see [REPRODUCE.md](REPRODUCE.md)). Results that go against nox-mem are reported next to the ones that favour it.
+> **The technical report behind these numbers has an erratum.** Version 1.0.7 on Zenodo ([doi:10.5281/zenodo.24753587](https://doi.org/10.5281/zenodo.24753587), 2026-12-02) lists 29 errors in report v1.0.6. Earlier versions of this section showed a cross-system table in which nox-mem led Mem0; the erratum withdraws that lead, and the section now follows it. Measurements were made with the research harness in [`memoria-nox`](https://github.com/totobusnello/memoria-nox) unless a row says this package (see [REPRODUCE.md](REPRODUCE.md)).
 
-### Retrieval against five memory systems
+### Retrieval against Mem0, frozen protocol (December 2026)
 
-A comparison planned and committed before the first run: the same corpus (6,830 LoCoMo and LongMemEval passages), the same 2,482 questions, each system at its documented default, scored by nDCG@10 at k = 10.
+A second protocol, committed before its first scored call, re-ran the comparison on the same 6,830 LoCoMo and LongMemEval documents and 2,482 questions, nDCG@10 at k = 10. Brackets are 95% cluster-bootstrap intervals. Source: [`rc5-results-2026-12-01.md`](https://github.com/totobusnello/memoria-nox/blob/main/paper/publication/ipm/rc5-results-2026-12-01.md).
 
-| System | Overall nDCG@10 | LoCoMo | LongMemEval | p50 latency |
-|---|---:|---:|---:|---:|
-| EverOS 1.3.1 (with a mandatory 4B re-ranker) | **0.6455** | **0.6585** | **0.5942** | 1,592 ms |
-| **nox-mem** (no re-ranker) | 0.5013 | 0.4952 | 0.5255 | 515.6 ms |
-| Zep 0.27.2 | 0.4546 | 0.4793 | 0.3567 | 6,002 ms |
-| Mem0 (on nox-mem's embedder) | 0.4331 | 0.4407 | 0.4030 | 349.8 ms |
+| Arm | Overall | LoCoMo | LongMemEval |
+|---|---:|---:|---:|
+| **nox-mem 3.11.2, this package from npm** | 0.4546 | 0.4499 | 0.4734 |
+| nox-mem harness retrieval core | 0.5013 | 0.4952 | 0.5255 |
+| Mem0 2.0.10 with LLM extraction, same Gemini embedder | 0.4758 | 0.4185 | 0.7030 |
+| Mem0 at its documented default (two repairs) | 0.4360 | 0.3796 | 0.6599 |
+| Mem0 storing raw passages, Qdrant with BM25 | 0.5062 | 0.4924 | 0.5610 |
 
-- **EverOS leads** on both datasets. Its pipeline cannot run without a cross-encoder re-ranker and nox-mem has none; the gap is not attributed to the re-ranker, because that was not measured.
-- **The embedder decides the order between nox-mem and Mem0.** With each system on its own default embedder (100 questions per dataset), Mem0 wins LoCoMo (0.4686 vs 0.4263) and nox-mem wins LongMemEval (0.5234 vs 0.4764). With both on `gemini-embedding-001` at 3072 dimensions, nox-mem leads on both datasets with disjoint confidence intervals.
-- Letta (about 16 minutes per query) and agentmemory did not produce full-set numbers; the report gives the reasons.
-- Latencies are from this harness and are not normalized for transport, so they are not a cross-system latency comparison.
+- **Overall, no difference is shown** between this package and Mem0 with extraction (+0.021 [−0.009; 0.052]) or at its default (−0.019 [−0.049; 0.015]). An interval that includes zero shows no difference, not equivalence. Mem0 storing raw passages with BM25 scores above the package (+0.0516 [0.0326; 0.0685], post-hoc).
+- **By dataset the results run in opposite directions:** Mem0 scores higher on LongMemEval (+0.230; +0.187), and lower or not differently on LoCoMo.
+- **The package scored 0.047 below the harness core.** An exploratory ablation traced it to two defaults acting together: the keyword leg required every word of the question, and query expansion added more lists of that kind. **3.11.3 changes both defaults.** On 45 synthetic Portuguese queries that took no part in choosing the change, 3.11.3 moved nDCG@10 from 0.5968 to 0.7025 against 3.11.2 (+0.106 [0.027; 0.181], one run). How 3.11.3 compares with Mem0 is being measured in a pre-registered study on LongMemEval_S; it has no result yet.
+- **Speed and cost on one host** (300 queries, median): this package 1,271 ms with expansion on, 996 ms with it off; Mem0 raw passages 1,404 ms, with extraction 2,268 ms, at its default 5,578 ms. Building the corpus cost Mem0 US$ 31.48 with extraction; the package makes no LLM call at ingest (about US$ 0.53 of embeddings, estimated).
+
+Earlier runs, as the erratum corrects them: EverOS 1.3.1 scored 0.6455 overall against the harness core's 0.5013, with LLM extraction at ingest and a cross-encoder re-ranker on the surface that was scored; Zep 0.27.2 scored 0.4546. The earlier Mem0 row (0.4331) ran on Chroma with BM25 off and without extraction, so it did not measure Mem0 as described.
 
 ### Agent-memory benchmark (EverMemBench)
 
@@ -257,41 +251,39 @@ LLM-judged answers, five batches (3,121 queries), top-k = 20, no re-ranker, agai
 | Gemini-3-flash | 63.28% | 59.27% | +4.01 pp |
 | GPT-4.1-mini | 51.68% | 42.55% | +9.13 pp |
 
+- **The comparison is unverified** (erratum E28): 62% of the questions are multiple choice scored by letter match, our Overall weights sub-dimensions by query count while the benchmark's table averages nine of them, the per-question files were not retained, and the judge behind the MemOS rows is unknown.
 - **Multi-hop is a loss:** 6.02% against 10.84% for MemOS on Gemini-3-flash, and 3.21% against 18.88% on GPT-4.1-mini.
 - On Gemini-3-flash the full-context baseline reaches 72.61%, above both memory systems, so this is not a state-of-the-art result.
 - The benchmark was published by the vendor of EverOS.
 
 ### What the ranking signals do
 
-On a 100-query golden set, almost all of the ranking gain comes from section-aware ranking of entity files: with only the section boost on, nDCG@10 is 0.6228, 99.86% of the full stack. The severity ("pain") term has no measured effect: Δ = +0.0065 nDCG@10, 95% CI [−0.0143, +0.0338], n = 31. It stays in the salience score as one weight among four.
+The ablation behind the earlier claim here (section boost = 99.86% of the stack) ran on a synthetic set whose gold was chosen to reward the boosts, so it is a mechanism test, not a measure of gain (erratum E22). The severity ("pain") term showed no measured effect: Δ = +0.0065 nDCG@10, 95% CI [−0.0143, +0.0338], n = 31. It stays in the salience score as one weight among four, and salience is in shadow by default.
 
-### Production characteristics
-
-Measured on the production host on 2026-05-29 (4 vCPU, 16 GB, six agents, 69,135 chunks).
+### Operational characteristics
 
 | Dimension | nox-mem |
 |---|---:|
-| Hybrid search (BM25 + dense + RRF) | 529 ms p50, 744 ms p99 |
-| Knowledge-graph path (`GET /api/kg/path`, no model call) | 2.5 ms p50 |
-| Resident memory | 399 MB idle, 423 MB at ten concurrent requests |
-| Services and mandatory third-party keys | 1 process, 0 keys (embeddings optional) |
+| Hybrid search, one host (n = 300 queries, median) | 1,271 ms (3.11.2, expansion on) · 996 ms (expansion off) |
+| Resident memory of the serving process | 399 MB idle; the file watcher and scheduled jobs, when used, run beside it |
+| Services and mandatory third-party keys | one SQLite file, no database or vector service; 0 keys for keyword search, an embedding key for hybrid |
 | Cost per hybrid query | one embedding call, about $1.50 per million queries |
 
 <sub>
-For comparison, from each project's own documentation and not measured by us: Mem0 runs Postgres and Qdrant and needs an OpenAI key; Zep runs Zep and Postgres and does not start without a paid LLM key; EverOS's docker-compose runs MongoDB, Elasticsearch, Milvus, Redis and Postgres. <b>&lt; $11/mo</b> in the header assumes the cheapest Hostinger VPS and the Google AI Studio free tier.
+For comparison, from each project's own documentation and not measured by us: Mem0 runs Postgres and Qdrant and needs an OpenAI key; Zep needs an LLM key to start, and a paid one to extract; EverOS's docker-compose runs MongoDB, Elasticsearch, Milvus, Redis and Postgres.
 </sub>
 
 ---
 
 ## 📚 Publications
 
-The technical report describes the system and the comparison above: *nox-mem* technical report, Zenodo, [doi:10.5281/zenodo.23147633](https://doi.org/10.5281/zenodo.23147633). The studies that followed it (evaluation on a Portuguese agent memory, construction of memory by LLMs, knowledge-graph repair, whether agents consult their memory) are listed with their DOIs in the [`memoria-nox` README](https://github.com/totobusnello/memoria-nox#other-publications-from-this-repository) and at [labf.bio/research](https://labf.bio/research/). None is peer reviewed.
+The technical report describes the system: *nox-mem* technical report, Zenodo, v1.0.7 with an itemized erratum, [doi:10.5281/zenodo.24753587](https://doi.org/10.5281/zenodo.24753587). The studies that followed it (evaluation on a Portuguese agent memory, construction of memory by LLMs, knowledge-graph repair, whether agents consult their memory) are listed with their DOIs in the [`memoria-nox` README](https://github.com/totobusnello/memoria-nox#other-publications-from-this-repository) and at [labf.bio/research](https://labf.bio/research/). None is peer reviewed.
 
 ---
 
 ## 🔌 Multi-provider
 
-Default is **Gemini via Google AI Studio** for both LLM and embeddings (`GEMINI_API_KEY`). The **RAG answer/reflect layer and embeddings** are provider-pluggable at runtime — no rebuild:
+Default is **Gemini via Google AI Studio** for both LLM and embeddings (`GEMINI_API_KEY`). **`reflect` and embeddings** are provider-pluggable at runtime — no rebuild. `answer` uses Gemini:
 
 - **LLM** (`NOX_LLM_PROVIDER`) — `gemini` (default) or `openai`, where `openai` drives **any OpenAI-compatible endpoint**: OpenAI, DeepSeek, OpenRouter, Together, or a local Ollama/vLLM. `anthropic` is interface-ready but **not yet implemented**.
 - **Embedding** (`NOX_EMBEDDING_PROVIDER`) — `gemini` (default, 3072-d) or `openai` (any OpenAI-compatible embeddings endpoint). `voyage` is interface-ready but **not yet implemented**.
@@ -310,7 +302,7 @@ NOX_EMBEDDING_DIM=3072        # MUST equal the vec0 table dim
 NOX_EMBEDDING_API_KEY=sk-...
 ```
 
-> ℹ️ **Scope of provider routing today:** the RAG answer layer (`reflect` / `/api/answer`) and embeddings honor the env vars above. Some internal LLM operations — knowledge-graph extraction, consolidation, digest, and query expansion — still call Gemini directly and require `GEMINI_API_KEY` even when another provider is set. Routing every path through the provider layer is on the roadmap.
+> ℹ️ **Scope of provider routing today:** `reflect` (`/api/reflect`) and embeddings honor the env vars above; `answer` (`/api/answer`) calls Gemini. Some internal LLM operations — knowledge-graph extraction, consolidation, digest, and query expansion — still call Gemini directly and require `GEMINI_API_KEY` even when another provider is set. Routing every path through the provider layer is on the roadmap.
 
 > ⚠️ **Dimension lock:** the sqlite-vec table is created with a fixed dimension. Switching embedding provider or model requires re-embedding the **entire corpus** with a single model at a single dimension matching the `vec0` table. `text-embedding-3-large` supports `dimensions=3072` (same as the default Gemini table). Vectors from different models are not comparable — mixing silently corrupts semantic search. Full env reference: [`nox-mem/README.md`](./nox-mem/README.md).
 
