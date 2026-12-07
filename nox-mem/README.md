@@ -137,9 +137,9 @@ nox-mem stats
 
 By default nox-mem uses **Gemini via Google AI Studio** for both LLM synthesis and embeddings (`GEMINI_API_KEY`, model `gemini-2.5-flash-lite`, embeddings `gemini-embedding-001` at 3072 dimensions).
 
-The RAG answer/reflect layer and embeddings are provider-pluggable at runtime — no rebuild required. Note: some internal LLM operations (knowledge-graph extraction, consolidation, digest, session distill, query expansion) still call Gemini directly and require `GEMINI_API_KEY` even when another provider is set — full provider routing is on the roadmap.
+`reflect` and embeddings are provider-pluggable at runtime — no rebuild required. `answer` calls Gemini (`GEMINI_API_KEY`). Note: some internal LLM operations (knowledge-graph extraction, consolidation, digest, session distill, query expansion) still call Gemini directly and require `GEMINI_API_KEY` even when another provider is set — full provider routing is on the roadmap.
 
-### LLM synthesis (reflect, answer)
+### LLM synthesis (reflect)
 
 Supported values for `NOX_LLM_PROVIDER`: `gemini` (default) · `openai` (any OpenAI-compatible endpoint). `anthropic` is interface-ready but not yet implemented.
 
