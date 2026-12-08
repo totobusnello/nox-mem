@@ -3,6 +3,10 @@ import { getDb } from "./db.js";
 import { TIER_BOOST } from "./tier-manager.js";
 import { expandQuery } from "./search-expansion.js";
 import { dedupe } from "./search-dedup.js";
+import {
+  ftsCandidates, rrfParams, dedupSkip, searchTracePath, effectiveNoxEnv, appendTrace,
+  type FtsLegTrace, type DenseLegTrace, type DedupTrace, type LegState,
+} from "./search-switches.js";
 import { calculateSalience, calculateSalienceLegacy, getSalienceMode } from "./salience.js";
 import { rerankByTemporalProximity, logTemporalProbe, temporalQueryKind } from "./temporal-retrieval.js";
 import { countQueryEntities } from "./query-entity-count.js";
@@ -481,6 +485,13 @@ export function hybridFtsQueryMode(env: NodeJS.ProcessEnv = process.env): "or" |
 export interface FtsSearchOptions {
   /** "or": query FTS5 with buildFtsOrQuery() directly (no AND attempt). Default: AND, then the OR fallback rule. */
   ftsQuery?: "and" | "or";
+  /** NOX_SEARCH_TRACE: filled in by search() when set; never changes the result. */
+  trace?: FtsLegTrace;
+}
+
+/** Fresh FTS-leg trace record. */
+function newFtsTrace(query: string): FtsLegTrace {
+  return { query, states: [], notes: [], attempts: [], candidates: [], returned: [] };
 }
 
 export function search(
@@ -492,17 +503,37 @@ export function search(
 ): SearchResult[] {
   const db = getDb();
   const sanitized = query.replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
-  if (!sanitized) return [];
+  const tr = opts.trace;
+  if (!sanitized) {
+    if (tr) { tr.states.push("zero_matches"); tr.notes.push("empty_sanitized_query"); }
+    return [];
+  }
 
   // G10d: compute entity count once per query (amortised via cache, <1ms hot path).
   const { count: queryEntityCount } = countQueryEntities(query, db);
+
+  // NOX_FTS_CANDIDATES (default 20): size of the FTS candidate list. Read at call time.
+  const ftsLimit = ftsCandidates();
 
   // P3 temporal filter: hard SQL pre-filter, applied before LIMIT so the 20
   // candidates are drawn from the allowed window. Never a ranking term.
   // Without a filter the statement is byte-identical to the unfiltered one.
   const temporal = buildTemporalClause(filter);
 
-  const runFts = (match: string): FtsRow[] =>
+  const runFts = (match: string): FtsRow[] => {
+    const att: { match: string; params: unknown[]; limit: number; rows: number; error?: string } | null =
+      tr ? { match, params: [match, ...(temporal?.params ?? [])], limit: ftsLimit, rows: 0 } : null;
+    if (att) tr!.attempts.push(att);
+    try {
+      const out = runFtsSql(match);
+      if (att) att.rows = out.length;
+      return out;
+    } catch (e) {
+      if (att) att.error = (e as Error).message;
+      throw e;
+    }
+  };
+  const runFtsSql = (match: string): FtsRow[] =>
     db.prepare(`
       SELECT c.id, c.source_file, c.chunk_type, c.chunk_text, c.source_date,
              c.tier, c.source_type, c.section, c.section_boost,
@@ -512,7 +543,7 @@ export function search(
       FROM chunks_fts
       JOIN chunks c ON c.id = chunks_fts.rowid
       WHERE chunks_fts MATCH ?${temporal ? ` AND ${temporal.sql}` : ""}
-      ORDER BY rank LIMIT 20
+      ORDER BY rank LIMIT ${ftsLimit}
     `).all(match, ...(temporal?.params ?? [])) as FtsRow[];
 
   let rows: FtsRow[];
@@ -520,6 +551,7 @@ export function search(
   try {
     rows = runFts(orFirst ?? sanitized);
   } catch {
+    if (tr) { tr.states.push("sql_error"); tr.notes.push(tr.attempts[tr.attempts.length - 1]?.error ?? "sql_error"); }
     return [];
   }
 
@@ -531,8 +563,10 @@ export function search(
       try {
         rows = runFts(orQuery);
       } catch {
+        if (tr) { tr.states.push("sql_error"); tr.notes.push(tr.attempts[tr.attempts.length - 1]?.error ?? "sql_error"); }
         return [];
       }
+      if (tr) { tr.states.push("fallback"); tr.notes.push("or_fallback_after_empty_and"); }
     }
   }
 
@@ -576,6 +610,13 @@ export function search(
   scored.sort((a, b) => b.score - a.score);
   const results = scored.slice(0, limit);
 
+  if (tr) {
+    const rankById = new Map(rows.map((r) => [r.id, r.rank] as const));
+    tr.candidates = scored.map((r) => ({ id: r.id, bm25: rankById.get(r.id) as number, score: r.score }));
+    tr.returned = results.map((r) => r.id);
+    tr.states.push(rows.length === 0 ? "zero_matches" : "ran");
+  }
+
   // Track access (skipped when trackAccess=false, e.g. healthchecks/canary)
   recordAccess(db, results.map((r) => r.id), trackAccess);
 
@@ -604,8 +645,11 @@ export async function searchSemantic(
   limit: number = 5,
   trackAccess: boolean = true,
   filter?: TemporalFilter,
+  /** NOX_SEARCH_TRACE: filled in when set; never changes the result. */
+  trace?: DenseLegTrace,
 ): Promise<SearchResult[]> {
   const temporal = buildTemporalClause(filter);
+  if (trace) { trace.query = query; }
   try {
     const { embedText, semanticSearch, ensureVecTable, countEmbedded, queryEmbedTimeoutMs } = await import("./embed.js");
     const db = getDb();
@@ -615,7 +659,12 @@ export async function searchSemantic(
     const vecCount = countEmbedded(db);
     if (vecCount === 0) {
       console.error("[WARN] Vector index empty — run 'nox-mem vectorize' first. Falling back to FTS5.");
-      return search(query, limit, trackAccess, filter);
+      if (trace) {
+        trace.states.push("fallback");
+        trace.notes.push("vector_index_empty");
+        trace.fallbackFts = { query, states: [], notes: [], attempts: [], candidates: [], returned: [] };
+      }
+      return search(query, limit, trackAccess, filter, trace ? { trace: trace.fallbackFts } : {});
     }
 
     // G10d: compute entity count once per query (shared cache with FTS path).
@@ -629,6 +678,7 @@ export async function searchSemantic(
     // Capped: the candidate ids go into an IN (...) list, and an uncapped
     // `?limit=5000` would ask for 100k bound variables (SQLite max 32766).
     const knnK = temporal ? Math.max(limit * 2, Math.min(Math.max(limit * 20, 200), 2000)) : limit * 2;
+    if (trace) trace.k = knnK;
     let rows = semanticSearch(db, queryEmbedding, knnK);
 
     if (temporal && rows.length > 0) {
@@ -641,7 +691,10 @@ export async function searchSemantic(
       rows = rows.filter((r) => allowed.has(r.chunk_id)).slice(0, limit * 2);
     }
 
-    if (rows.length === 0) return [];
+    if (rows.length === 0) {
+      if (trace) trace.states.push("zero_matches");
+      return [];
+    }
 
     // Fetch boost-stack columns in one shot.
     const chunkIds = rows.map((r) => r.chunk_id).filter(Boolean);
@@ -712,6 +765,13 @@ export async function searchSemantic(
     scored.sort((a, b) => b.score - a.score);
     const semResults = scored.slice(0, limit);
 
+    if (trace) {
+      const distById = new Map(rows.map((r) => [r.chunk_id, r.distance] as const));
+      trace.candidates = scored.map((r) => ({ id: r.id, distance: distById.get(r.id) as number, score: r.score }));
+      trace.returned = semResults.map((r) => r.id);
+      trace.states.push("ran");
+    }
+
     // Track access (skipped when trackAccess=false, e.g. healthchecks/canary)
     recordAccess(db, semResults.map((r) => r.id), trackAccess);
 
@@ -719,7 +779,12 @@ export async function searchSemantic(
   } catch (err) {
     // Fallback to FTS if vector index not ready
     console.error("[WARN] Semantic search failed, falling back to FTS:", (err as Error).message);
-    return search(query, limit, trackAccess, filter);
+    if (trace) {
+      trace.states.push("fallback");
+      trace.notes.push(`semantic_error: ${(err as Error).message}`);
+      trace.fallbackFts = { query, states: [], notes: [], attempts: [], candidates: [], returned: [] };
+    }
+    return search(query, limit, trackAccess, filter, trace ? { trace: trace.fallbackFts } : {});
   }
 }
 
@@ -794,19 +859,35 @@ export async function searchHybrid(
   const t0 = Date.now();
   const perVariantLimit = limit * 2;
 
+  // Research switches (3.11.5), read at call time. Defaults reproduce 3.11.4.
+  dedupSkip(); // an unknown NOX_DEDUP_SKIP token throws here, before any work starts
+  const rrf = rrfParams();
+  const tracePath = searchTracePath();
+  const ftsTraces: FtsLegTrace[] = [];
+  const denseTrace: DenseLegTrace | undefined = tracePath
+    ? { query: query.trim(), states: [], notes: [], k: null, candidates: [], returned: [] }
+    : undefined;
+  const newFts = (q: string): FtsLegTrace | undefined => {
+    if (!tracePath) return undefined;
+    const t: FtsLegTrace = { query: q, states: [], notes: [], attempts: [], candidates: [], returned: [] };
+    ftsTraces.push(t);
+    return t;
+  };
+
   // Kick off original-query searches IMMEDIATELY and expansion in parallel.
   // Total time = max(expansion + variantFTS, originalFTS+semantic) — does not block
   // the original search behind a 500-1500ms Gemini call.
   const ftsOpts: FtsSearchOptions = { ftsQuery: hybridFtsQueryMode() };
-  const originalFtsPromise = Promise.resolve(search(query.trim(), perVariantLimit, trackAccess, filter, ftsOpts));
-  const semPromise = searchSemantic(query.trim(), perVariantLimit * 2, trackAccess, filter);
+  const traced = (q: string): FtsSearchOptions => (tracePath ? { ...ftsOpts, trace: newFts(q) } : ftsOpts);
+  const originalFtsPromise = Promise.resolve(search(query.trim(), perVariantLimit, trackAccess, filter, traced(query.trim())));
+  const semPromise = searchSemantic(query.trim(), perVariantLimit * 2, trackAccess, filter, denseTrace);
   const expansionPromise = expandQuery(query);
 
   const expansion = await expansionPromise;
   const variants = expansion.variants;
 
   // Variants (excluding the original, which is already running) → FTS only.
-  const extraVariantFtsPromises = variants.slice(1).map((v) => Promise.resolve(search(v, perVariantLimit, trackAccess, filter, ftsOpts)));
+  const extraVariantFtsPromises = variants.slice(1).map((v) => Promise.resolve(search(v, perVariantLimit, trackAccess, filter, traced(v))));
 
   const allBatches = await Promise.all([
     originalFtsPromise,
@@ -816,6 +897,7 @@ export async function searchHybrid(
 
   // Fuse via RRF. Rank within EACH batch.
   const scoreMap = new Map<string, SearchResult & { rrfScore: number; saw_semantic: boolean }>();
+  const fusionTrace = new Map<string, { ids: number[]; contributions: Array<{ list: string; rank: number; weight: number; rrf: number }> }>();
   const semanticBatchIdx = allBatches.length - 1; // last is the semantic batch
 
   allBatches.forEach((batch, batchIdx) => {
@@ -823,7 +905,18 @@ export async function searchHybrid(
     batch.forEach((r, rank) => {
       const key = `${r.source_file}::${r.chunk_text.substring(0, 50)}`;
       const existing = scoreMap.get(key);
-      const scoreInc = rrfScore(rank);
+      const scoreInc = (isSemanticBatch ? rrf.wSem : rrf.wFts) * rrfScore(rank, rrf.k);
+      if (tracePath) {
+        let ft = fusionTrace.get(key);
+        if (!ft) { ft = { ids: [], contributions: [] }; fusionTrace.set(key, ft); }
+        if (r.id !== undefined && !ft.ids.includes(r.id)) ft.ids.push(r.id);
+        ft.contributions.push({
+          list: isSemanticBatch ? "dense" : batchIdx === 0 ? "fts:original" : `fts:variant${batchIdx}`,
+          rank,
+          weight: isSemanticBatch ? rrf.wSem : rrf.wFts,
+          rrf: scoreInc,
+        });
+      }
       if (existing) {
         existing.rrfScore += scoreInc;
         existing.saw_semantic = existing.saw_semantic || isSemanticBatch;
@@ -846,15 +939,45 @@ export async function searchHybrid(
     if (v.saw_semantic && v.match_type !== "semantic") v.match_type = "hybrid";
   }
 
-  const preDedup = Array.from(scoreMap.values())
-    .sort((a, b) => b.rrfScore - a.rrfScore)
-    .slice(0, Math.max(limit * 3, 15))
+  const sortedFused = Array.from(scoreMap.entries()).sort((a, b) => b[1].rrfScore - a[1].rrfScore);
+  const preDedupCut = Math.max(limit * 3, 15);
+  const preDedup = sortedFused
+    .map(([, v]) => v)
+    .slice(0, preDedupCut)
     .map(({ rrfScore: s, saw_semantic: _, ...r }) => ({ ...r, score: Math.round(s * 1000 * 100) / 100 }));
 
-  const final = dedupe(preDedup, limit);
+  const dedupTrace: DedupTrace | undefined = tracePath ? { layers: [], final: [] } : undefined;
+  const final = dedupe(preDedup, limit, dedupTrace);
 
   const hasSemantic = final.some((r) => r.match_type === "semantic" || r.match_type === "hybrid");
   logTelemetry(query, variants.length, final.length, hasSemantic, Date.now() - t0, expansion.reason, final, telemetryCaller(caller, trackAccess));
+
+  if (tracePath) {
+    appendTrace(tracePath, {
+      query,
+      limit,
+      env: effectiveNoxEnv(),
+      switches: { ftsCandidates: ftsCandidates(), dedupSkip: [...dedupSkip()], rrf },
+      expansion: { variants, skipped: expansion.skipped, reason: expansion.reason ?? null },
+      fts: ftsTraces,
+      dense: denseTrace,
+      fusion: {
+        keys: sortedFused.map(([key, v]) => ({
+          key,
+          representativeId: v.id,
+          mergedIds: fusionTrace.get(key)?.ids ?? [],
+          contributions: fusionTrace.get(key)?.contributions ?? [],
+          fused: v.rrfScore,
+        })),
+        order: sortedFused.map(([, v]) => v.id),
+        preDedupCut,
+        preDedupSize: preDedup.length,
+        preDedupIds: preDedup.map((r) => r.id),
+      },
+      dedupe: dedupTrace,
+      final: final.map((r) => r.id),
+    });
+  }
 
   // D49 Phase 1 — temporal proximity rerank, shadow-mode opt-in.
   // Only activates if NOX_TEMPORAL_PATH=shadow|active. In shadow mode the
