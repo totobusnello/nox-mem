@@ -28,6 +28,7 @@
  */
 
 import type { SearchResult } from "./search.js";
+import { dedupSkip, type DedupLayer, type DedupTrace } from "./search-switches.js";
 
 const SIMILARITY_THRESHOLD = 0.85;
 const PREFIX_LEN = 180;
@@ -73,60 +74,109 @@ export function _layer4Cap(r: Pick<SearchResult, "section">): number {
   return r.section != null ? MAX_PER_FILE_FINAL_ENTITY : MAX_PER_FILE_FINAL;
 }
 
-export function dedupe(results: SearchResult[], limit: number): SearchResult[] {
+export function dedupe(results: SearchResult[], limit: number, trace?: DedupTrace): SearchResult[] {
+  // NOX_DEDUP_SKIP is read at call time; an unknown token throws (even for empty input).
+  const skip = dedupSkip();
   if (results.length === 0) return results;
+
+  const layerTrace = (layer: DedupLayer, input: SearchResult[], output: SearchResult[], dropped: Array<{ r: SearchResult; reason: string }>) => {
+    if (!trace) return;
+    trace.layers.push({
+      layer,
+      skipped: skip.has(layer),
+      input: input.map((r) => r.id),
+      output: output.map((r) => r.id),
+      dropped: dropped.map((d) => ({ id: d.r.id, reason: d.reason })),
+    });
+  };
 
   // Layer 1: max MAX_PER_FILE_PRE por source_file (preserva ordem de score)
   const perFileCount = new Map<string, number>();
-  const afterFileCap: SearchResult[] = [];
-  for (const r of results) {
-    const c = perFileCount.get(r.source_file) || 0;
-    if (c < MAX_PER_FILE_PRE) {
-      afterFileCap.push(r);
-      perFileCount.set(r.source_file, c + 1);
+  let afterFileCap: SearchResult[] = [];
+  const dropped1: Array<{ r: SearchResult; reason: string }> = [];
+  if (skip.has("L1")) {
+    afterFileCap = results;
+  } else {
+    for (const r of results) {
+      const c = perFileCount.get(r.source_file) || 0;
+      if (c < MAX_PER_FILE_PRE) {
+        afterFileCap.push(r);
+        perFileCount.set(r.source_file, c + 1);
+      } else {
+        dropped1.push({ r, reason: "L1:max_per_file_pre" });
+      }
     }
   }
+  layerTrace("L1", results, afterFileCap, dropped1);
 
   // Layer 2: remove near-duplicates por Jaccard
-  const afterJaccard: SearchResult[] = [];
-  for (const r of afterFileCap) {
-    const isDup = afterJaccard.some((kept) => jaccardSim(r.chunk_text, kept.chunk_text) >= SIMILARITY_THRESHOLD);
-    if (!isDup) afterJaccard.push(r);
+  let afterJaccard: SearchResult[] = [];
+  const dropped2: Array<{ r: SearchResult; reason: string }> = [];
+  if (skip.has("L2")) {
+    afterJaccard = afterFileCap;
+  } else {
+    for (const r of afterFileCap) {
+      const isDup = afterJaccard.some((kept) => jaccardSim(r.chunk_text, kept.chunk_text) >= SIMILARITY_THRESHOLD);
+      if (!isDup) afterJaccard.push(r);
+      else dropped2.push({ r, reason: "L2:jaccard_near_duplicate" });
+    }
   }
+  layerTrace("L2", afterFileCap, afterJaccard, dropped2);
 
   // Layer 3: satura no máximo TYPE_SATURATION_RATIO de um único chunk_type
   // Aplica só se há diversidade disponível — senão retorna o que tem.
-  const maxOfType = Math.max(1, Math.ceil(limit * TYPE_SATURATION_RATIO));
-  const typeCount = new Map<string, number>();
-  const afterTypeCap: SearchResult[] = [];
+  let afterTypeCap: SearchResult[] = [];
   const benched: SearchResult[] = [];
-  for (const r of afterJaccard) {
-    const c = typeCount.get(r.chunk_type) || 0;
-    if (c < maxOfType) {
-      afterTypeCap.push(r);
-      typeCount.set(r.chunk_type, c + 1);
-    } else {
-      benched.push(r);
+  if (skip.has("L3")) {
+    afterTypeCap = afterJaccard;
+  } else {
+    const maxOfType = Math.max(1, Math.ceil(limit * TYPE_SATURATION_RATIO));
+    const typeCount = new Map<string, number>();
+    for (const r of afterJaccard) {
+      const c = typeCount.get(r.chunk_type) || 0;
+      if (c < maxOfType) {
+        afterTypeCap.push(r);
+        typeCount.set(r.chunk_type, c + 1);
+      } else {
+        benched.push(r);
+      }
+    }
+    // Se não chegamos no limit, recuperamos do banco (melhor ter mais resultados)
+    while (afterTypeCap.length < limit && benched.length > 0) {
+      afterTypeCap.push(benched.shift()!);
     }
   }
-  // Se não chegamos no limit, recuperamos do banco (melhor ter mais resultados)
-  while (afterTypeCap.length < limit && benched.length > 0) {
-    afterTypeCap.push(benched.shift()!);
-  }
+  layerTrace("L3", afterJaccard, afterTypeCap, benched.map((r) => ({ r, reason: "L3:type_saturation" })));
 
   // Layer 4: final cap per source_file — G12 R3 carve-out for entity chunks
   // (section!=NULL → 3, else → 2). Rollback: NOX_DISABLE_G12_R3=1.
   const finalFileCount = new Map<string, number>();
   const final: SearchResult[] = [];
-  for (const r of afterTypeCap) {
-    const c = finalFileCount.get(r.source_file) || 0;
-    const localCap = _layer4Cap(r);
-    if (c < localCap) {
+  const dropped4: Array<{ r: SearchResult; reason: string }> = [];
+  if (skip.has("L4")) {
+    for (const r of afterTypeCap) {
       final.push(r);
-      finalFileCount.set(r.source_file, c + 1);
+      if (final.length >= limit) break;
     }
-    if (final.length >= limit) break;
+    for (const r of afterTypeCap.slice(final.length)) dropped4.push({ r, reason: "limit_reached" });
+  } else {
+    let visited = 0;
+    for (const r of afterTypeCap) {
+      visited++;
+      const c = finalFileCount.get(r.source_file) || 0;
+      const localCap = _layer4Cap(r);
+      if (c < localCap) {
+        final.push(r);
+        finalFileCount.set(r.source_file, c + 1);
+      } else {
+        dropped4.push({ r, reason: "L4:max_per_file_final" });
+      }
+      if (final.length >= limit) break;
+    }
+    for (const r of afterTypeCap.slice(visited)) dropped4.push({ r, reason: "limit_reached" });
   }
+  layerTrace("L4", afterTypeCap, final, dropped4);
+  if (trace) trace.final = final.map((r) => r.id);
 
   return final;
 }

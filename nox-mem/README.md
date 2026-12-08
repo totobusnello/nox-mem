@@ -131,6 +131,20 @@ nox-mem stats
 | `NOX_SPEAKER_FILTER` | empty | One-time V7 migration speaker classification. |
 | `NOX_NOTION_TOKEN_PATH` | `/root/.config/notion/api_key` | Path of an optional Notion token file (only `doctor` looks at it). |
 
+### Research switches (3.11.5; defaults unchanged)
+
+For research harnesses (leg ablations, sensitivity runs), not for tuning production. Each is read at call time; **with none set, rankings are exactly those of 3.11.4** (checked against a frozen 3.11.4 output in `src/__tests__/research-switches-parity.test.ts`).
+
+| Var | Default | Purpose |
+|---|---|---|
+| `NOX_FTS_CANDIDATES` | `20` | Positive integer: the `LIMIT` of the FTS query in `search()`. Anything else falls back to 20. |
+| `NOX_DEDUP_SKIP` | empty | Comma list of `L1,L2,L3,L4`: `dedupe()` layers to skip (L1 max 3 per file, L2 Jaccard ≥ 0.85, L3 type saturation with refill, L4 final per-file cap). An unknown token throws at call time. |
+| `NOX_RRF_K` | `60` | RRF constant `k` in `1/(k+rank+1)`. |
+| `NOX_RRF_W_FTS` / `NOX_RRF_W_SEM` | `1` / `1` | Weight of each FTS list (original query and expansion variants) / of the semantic list in the fusion. |
+| `NOX_SEARCH_TRACE` | unset | Path: appends one JSON line per `searchHybrid` call (query, `NOX_*` env without credentials, FTS SQL parameters and candidates with raw bm25, dense `k` and candidates with raw distance, leg states `ran`/`zero_matches`/`sql_error`/`fallback`/`off_by_design`, per-key RRF contributions and merged ids, pre-dedupe cut, input/output/dropped ids per dedupe layer, final ids). Tracing does not change the result. |
+
+In the trace, an FTS SQL error (which `search()` still turns into an empty list) shows as `sql_error`, and a dense leg that fell back to FTS (empty vector index, embedding failure) shows as `fallback` with the reason and the FTS list that stood in for it. `off_by_design` is reserved: no leg is switched off by design in 3.11.5.
+
 ---
 
 ## Multi-provider support
