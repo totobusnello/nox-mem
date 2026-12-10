@@ -8,6 +8,7 @@
  * materializados em vec_chunks via KNN sqlite-vec (padrão semanticSearch de
  * embed.ts). Métrica: L2 sobre vetores normalizados ⇒ cos = 1 - d²/2.
  */
+import { clampKnnK } from "./search-switches.js";
 import type Database from "better-sqlite3";
 
 export interface ChurnOpts {
@@ -75,7 +76,7 @@ export function detectChurn(db: Database.Database, opts: ChurnOpts): ChurnPair[]
 
   const pairs: ChurnPair[] = [];
   for (const nc of newChunks) {
-    const neighbors = knn.all(nc.embedding, k + 1) as Array<{
+    const neighbors = knn.all(nc.embedding, clampKnnK(k + 1)) as Array<{
       chunk_id: number;
       distance: number;
       source_file: string;

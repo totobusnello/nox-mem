@@ -11,12 +11,36 @@
  *   NOX_RRF_W_FTS        weight of every FTS batch in the RRF fusion, default 1
  *   NOX_RRF_W_SEM        weight of the semantic batch in the RRF fusion, default 1
  *   NOX_SEARCH_TRACE     path: one JSON line appended per searchHybrid call
+ *   NOX_FUSION_KEY       `prefix` (default) or `id`: how the RRF fusion keys a candidate (3.11.6); unknown value throws
  */
 
 import { appendFileSync } from "fs";
 
 export const DEFAULT_FTS_CANDIDATES = 20;
 export const DEFAULT_RRF_K = 60;
+
+/**
+ * sqlite-vec refuses a KNN `k` above 4,096 ("k value in knn query too large,
+ * provided N and the limit is 4096"). Every KNN call clamps to this (3.11.6);
+ * before, any search with limit > 512 threw in the dense leg and fell back to FTS.
+ */
+export const VEC0_MAX_K = 4096;
+
+/** k to hand to vec0: the requested k, clamped to VEC0_MAX_K. Unchanged for k <= 4,096. */
+export function clampKnnK(k: number): number {
+  return k > VEC0_MAX_K ? VEC0_MAX_K : k;
+}
+
+export type FusionKeyMode = "prefix" | "id";
+
+/** NOX_FUSION_KEY: `prefix` (default, 3.11.5 behaviour) or `id`. Anything else throws. */
+export function fusionKeyMode(env: NodeJS.ProcessEnv = process.env): FusionKeyMode {
+  const raw = env.NOX_FUSION_KEY;
+  if (raw === undefined || raw.trim() === "") return "prefix";
+  const t = raw.trim().toLowerCase();
+  if (t === "prefix" || t === "id") return t;
+  throw new Error(`NOX_FUSION_KEY: unknown value "${raw.trim()}" (valid: prefix,id)`);
+}
 
 export type DedupLayer = "L1" | "L2" | "L3" | "L4";
 const LAYERS: readonly DedupLayer[] = ["L1", "L2", "L3", "L4"];
@@ -104,8 +128,10 @@ export interface DenseLegTrace {
   query: string;
   states: LegState[];
   notes: string[];
-  /** k requested from vec0. */
+  /** k handed to vec0 (after the 4,096 clamp). */
   k: number | null;
+  /** Set only when the clamp applied: k asked for vs k used. */
+  kClamp?: { requested: number; used: number };
   candidates: DenseTraceRow[];
   returned: number[];
   /** Set when states includes "fallback": the FTS leg that stood in for the dense leg. */

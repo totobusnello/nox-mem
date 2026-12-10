@@ -29,7 +29,7 @@ export function setupEnv(prefix: string): string {
   for (const k of [
     "GEMINI_API_KEY", "OPENAI_API_KEY", "NOX_EMBEDDING_API_KEY", "NOX_EMBED_API_KEY", "NOX_QUERY_EXPANSION",
     "NOX_FTS_CANDIDATES", "NOX_DEDUP_SKIP", "NOX_RRF_K", "NOX_RRF_W_FTS", "NOX_RRF_W_SEM", "NOX_SEARCH_TRACE",
-    "NOX_HYBRID_FTS_QUERY", "NOX_FTS_OR_FALLBACK", "NOX_TEMPORAL_PATH",
+    "NOX_FUSION_KEY", "NOX_HYBRID_FTS_QUERY", "NOX_FTS_OR_FALLBACK", "NOX_TEMPORAL_PATH",
   ]) delete process.env[k];
   return root;
 }
