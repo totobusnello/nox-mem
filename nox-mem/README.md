@@ -131,7 +131,7 @@ nox-mem stats
 | `NOX_SPEAKER_FILTER` | empty | One-time V7 migration speaker classification. |
 | `NOX_NOTION_TOKEN_PATH` | `/root/.config/notion/api_key` | Path of an optional Notion token file (only `doctor` looks at it). |
 
-### Research switches (3.11.5; defaults unchanged)
+### Research switches (3.11.5, 3.11.6; defaults unchanged)
 
 For research harnesses (leg ablations, sensitivity runs), not for tuning production. Each is read at call time; **with none set, rankings are exactly those of 3.11.4** (checked against a frozen 3.11.4 output in `src/__tests__/research-switches-parity.test.ts`).
 
@@ -141,7 +141,10 @@ For research harnesses (leg ablations, sensitivity runs), not for tuning product
 | `NOX_DEDUP_SKIP` | empty | Comma list of `L1,L2,L3,L4`: `dedupe()` layers to skip (L1 max 3 per file, L2 Jaccard ≥ 0.85, L3 type saturation with refill, L4 final per-file cap). An unknown token throws at call time. |
 | `NOX_RRF_K` | `60` | RRF constant `k` in `1/(k+rank+1)`. |
 | `NOX_RRF_W_FTS` / `NOX_RRF_W_SEM` | `1` / `1` | Weight of each FTS list (original query and expansion variants) / of the semantic list in the fusion. |
+| `NOX_FUSION_KEY` | `prefix` | (3.11.6) How the RRF fusion keys a candidate: `prefix` = `source_file` + first 50 characters of the text (3.11.5 behaviour, byte-identical; two chunks of one file sharing a 50-char prefix merge into one key and add two RRF terms), `id` = the chunk id. Any other value throws at call time. The default stays `prefix`. |
 | `NOX_SEARCH_TRACE` | unset | Path: appends one JSON line per `searchHybrid` call (query, `NOX_*` env without credentials, FTS SQL parameters and candidates with raw bm25, dense `k` and candidates with raw distance, leg states `ran`/`zero_matches`/`sql_error`/`fallback`/`off_by_design`, per-key RRF contributions and merged ids, pre-dedupe cut, input/output/dropped ids per dedupe layer, final ids). Tracing does not change the result. |
+
+**3.11.6 fix: vec0 KNN `k` is clamped to 4,096.** sqlite-vec refuses a KNN `k` above 4,096, and `searchHybrid` asks the dense leg for `8 × limit`, so any search with `limit` > 512 threw inside the dense leg and silently fell back to FTS. Every KNN call now clamps `k` to 4,096 (`VEC0_MAX_K`), so the dense leg returns its top 4,096 instead of failing. Searches with `k` ≤ 4,096 are unchanged; when the clamp applies, the `NOX_SEARCH_TRACE` dense leg carries `kClamp: { requested, used }` and `k` is the value used.
 
 In the trace, an FTS SQL error (which `search()` still turns into an empty list) shows as `sql_error`, and a dense leg that fell back to FTS (empty vector index, embedding failure) shows as `fallback` with the reason and the FTS list that stood in for it. `off_by_design` is reserved: no leg is switched off by design in 3.11.5.
 

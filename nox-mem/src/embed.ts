@@ -16,6 +16,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { selectEmbeddingProvider, type EmbeddingProvider } from "./providers/index.js";
 // @ts-ignore
+import { clampKnnK } from "./search-switches.js";
 import { load as loadVec, getLoadablePath as vecLoadablePath } from "sqlite-vec";
 
 // Resolve the vec0 extension for the CURRENT platform. The previous hardcoded
@@ -451,6 +452,7 @@ export function semanticSearch(
   source_date: string | null;
 }> {
   loadVecSafe(db);
+  limit = clampKnnK(limit); // sqlite-vec refuses k > 4096
   const rows = db
     .prepare(
       `

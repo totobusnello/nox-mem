@@ -4,7 +4,7 @@ import { TIER_BOOST } from "./tier-manager.js";
 import { expandQuery } from "./search-expansion.js";
 import { dedupe } from "./search-dedup.js";
 import {
-  ftsCandidates, rrfParams, dedupSkip, searchTracePath, effectiveNoxEnv, appendTrace,
+  ftsCandidates, rrfParams, dedupSkip, clampKnnK, fusionKeyMode, searchTracePath, effectiveNoxEnv, appendTrace,
   type FtsLegTrace, type DenseLegTrace, type DedupTrace, type LegState,
 } from "./search-switches.js";
 import { calculateSalience, calculateSalienceLegacy, getSalienceMode } from "./salience.js";
@@ -678,8 +678,12 @@ export async function searchSemantic(
     // Capped: the candidate ids go into an IN (...) list, and an uncapped
     // `?limit=5000` would ask for 100k bound variables (SQLite max 32766).
     const knnK = temporal ? Math.max(limit * 2, Math.min(Math.max(limit * 20, 200), 2000)) : limit * 2;
-    if (trace) trace.k = knnK;
-    let rows = semanticSearch(db, queryEmbedding, knnK);
+    const usedK = clampKnnK(knnK);
+    if (trace) {
+      trace.k = usedK;
+      if (usedK !== knnK) trace.kClamp = { requested: knnK, used: usedK };
+    }
+    let rows = semanticSearch(db, queryEmbedding, usedK);
 
     if (temporal && rows.length > 0) {
       const ids = rows.map((r) => r.chunk_id).filter(Boolean);
@@ -860,6 +864,7 @@ export async function searchHybrid(
   const perVariantLimit = limit * 2;
 
   // Research switches (3.11.5), read at call time. Defaults reproduce 3.11.4.
+  const fusionKey = fusionKeyMode(); // unknown NOX_FUSION_KEY throws here too
   dedupSkip(); // an unknown NOX_DEDUP_SKIP token throws here, before any work starts
   const rrf = rrfParams();
   const tracePath = searchTracePath();
@@ -903,7 +908,9 @@ export async function searchHybrid(
   allBatches.forEach((batch, batchIdx) => {
     const isSemanticBatch = batchIdx === semanticBatchIdx;
     batch.forEach((r, rank) => {
-      const key = `${r.source_file}::${r.chunk_text.substring(0, 50)}`;
+      const key = fusionKey === "id" && r.id !== undefined
+        ? `id::${r.id}`
+        : `${r.source_file}::${r.chunk_text.substring(0, 50)}`;
       const existing = scoreMap.get(key);
       const scoreInc = (isSemanticBatch ? rrf.wSem : rrf.wFts) * rrfScore(rank, rrf.k);
       if (tracePath) {
