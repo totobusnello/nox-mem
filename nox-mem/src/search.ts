@@ -404,6 +404,21 @@ function recordAccess(
   ).run(ts, ...valid);
 }
 
+/**
+ * One access for each distinct id (missing ids skipped), for a caller that searched with
+ * `caller.deferAccess` and keeps only part of what searchHybrid returned.
+ */
+export function recordAccessForIds(ids: Array<number | undefined>): void {
+  recordAccess(getDb(), [...new Set(ids)], true);
+}
+
+/** The ids searchHybrid returns, each once, in order; results without an id are skipped. */
+function finalAccessIds(final: Array<{ id?: number }>): number[] {
+  const seen = new Set<number>();
+  for (const r of final) if (typeof r.id === "number") seen.add(r.id);
+  return [...seen];
+}
+
 // ─── FTS5 OR fallback (keyless installs) ─────────────────────────────────────
 //
 // FTS5 reads a space-separated query as an AND of every term, so a natural
@@ -809,8 +824,14 @@ function rrfScore(rank: number, k = 60): number {
  *
  * The agent comes from the `X-Agent-Name` header (HTTP) or `NOX_AGENT_NAME`
  * (every surface).
+ *
+ * `deferAccess`: the caller cuts what `searchHybrid` returns and records access
+ * itself, only on what it delivers (`recordAccessForIds`). The telemetry label
+ * does not change: `trackAccess=false` would also leave `access_count` alone,
+ * but it would label the search `probe:`. Used by answer, which searches topK*2
+ * and keeps topK.
  */
-export type SearchCaller = { surface?: string; agent?: string | null };
+export type SearchCaller = { surface?: string; agent?: string | null; deferAccess?: boolean };
 export function telemetryCaller(caller: SearchCaller, trackAccess: boolean): string {
   const clean = (v: string | null | undefined, fallback: string): string => {
     const t = (v ?? "").trim().toLowerCase();
@@ -884,15 +905,21 @@ export async function searchHybrid(
   // the original search behind a 500-1500ms Gemini call.
   const ftsOpts: FtsSearchOptions = { ftsQuery: hybridFtsQueryMode() };
   const traced = (q: string): FtsSearchOptions => (tracePath ? { ...ftsOpts, trace: newFts(q) } : ftsOpts);
-  const originalFtsPromise = Promise.resolve(search(query.trim(), perVariantLimit, trackAccess, filter, traced(query.trim())));
-  const semPromise = searchSemantic(query.trim(), perVariantLimit * 2, trackAccess, filter, denseTrace);
+  //
+  // Legs never record access. Each leg used to bump every one of its candidates (FTS limit*2,
+  // dense limit*4, one FTS batch per expansion variant) before fusion, so a chunk in both legs got
+  // +2 and a candidate the fusion dropped got +1, and `last_accessed_at` (read by salience recency)
+  // moved with them. The FTS bump also landed before the dense leg read the counters, inside the
+  // same search. Access is now recorded once, below, on the ids this function returns.
+  const originalFtsPromise = Promise.resolve(search(query.trim(), perVariantLimit, false, filter, traced(query.trim())));
+  const semPromise = searchSemantic(query.trim(), perVariantLimit * 2, false, filter, denseTrace);
   const expansionPromise = expandQuery(query);
 
   const expansion = await expansionPromise;
   const variants = expansion.variants;
 
   // Variants (excluding the original, which is already running) → FTS only.
-  const extraVariantFtsPromises = variants.slice(1).map((v) => Promise.resolve(search(v, perVariantLimit, trackAccess, filter, traced(v))));
+  const extraVariantFtsPromises = variants.slice(1).map((v) => Promise.resolve(search(v, perVariantLimit, false, filter, traced(v))));
 
   const allBatches = await Promise.all([
     originalFtsPromise,
@@ -955,6 +982,10 @@ export async function searchHybrid(
 
   const dedupTrace: DedupTrace | undefined = tracePath ? { layers: [], final: [] } : undefined;
   const final = dedupe(preDedup, limit, dedupTrace);
+
+  // Once per search, only what is returned, each id once (skipped when trackAccess=false, and when
+  // the caller cuts the results and records what it keeps itself: caller.deferAccess).
+  recordAccess(getDb(), finalAccessIds(final), trackAccess && !caller.deferAccess);
 
   const hasSemantic = final.some((r) => r.match_type === "semantic" || r.match_type === "hybrid");
   logTelemetry(query, variants.length, final.length, hasSemantic, Date.now() - t0, expansion.reason, final, telemetryCaller(caller, trackAccess));
@@ -1059,6 +1090,7 @@ export function formatResultsForAgent(results: SearchResult[], budget: number = 
 
 export const _internals = {
   recordAccess,
+  finalAccessIds,
   SOURCE_TYPE_BOOST,
   SECTION_BOOST,
   BOOST_TYPES,

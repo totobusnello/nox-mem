@@ -13,11 +13,13 @@
  *   3. Cap to topK.
  *   4. Assign marker_id = "chunk_1".."chunk_N" stable to retrieved order.
  *
- * Pure function: no DB writes, no LLM calls.
+ * No LLM calls. One DB write: an access (access_count +1, last_accessed_at)
+ * on each chunk returned, once — not on the topK overfetch it cuts
+ * (before, searchHybrid counted all topK*2 it returned).
  */
 
 import type { RawChunk, RetrievedChunk } from "./types.js";
-import { searchHybrid } from "../../search.js";
+import { searchHybrid, recordAccessForIds } from "../../search.js";
 import type { TemporalFilter } from "../dates.js";
 
 
@@ -27,14 +29,21 @@ import type { TemporalFilter } from "../dates.js";
  */
 export type RawSearchFn = (question: string, topK: number, filter?: TemporalFilter) => Promise<RawChunk[]>;
 
+/** Records one access on each chunk id the answer keeps. */
+export type AccessRecorderFn = (chunkIds: number[]) => void;
+
 let injectedSearch: RawSearchFn | null = null;
+let injectedRecorder: AccessRecorderFn | null = null;
 
 /**
  * Test-only seam: replace the underlying raw search with a stub.
  * Pass `null` to restore real-prod hybridSearch binding (set by VPS adapter).
+ * With a stub, access goes only to `recorder` (none by default): fixture ids
+ * must never reach the real database.
  */
-export function __setRawSearchForTests(fn: RawSearchFn | null): void {
+export function __setRawSearchForTests(fn: RawSearchFn | null, recorder: AccessRecorderFn | null = null): void {
   injectedSearch = fn;
+  injectedRecorder = recorder;
 }
 
 /**
@@ -49,8 +58,14 @@ async function defaultRawSearch(
   topK: number,
   filter?: TemporalFilter
 ): Promise<RawChunk[]> {
-  // trackAccess stays at its default (true), exactly as before the filter existed.
-  const hits = await searchHybrid(question, topK, true, filter, { surface: "answer", agent: process.env.NOX_AGENT_NAME });
+  // trackAccess stays at its default (true), exactly as before the filter existed. deferAccess: the
+  // caller overfetches and cuts, so retrieveContext records access on what it keeps; the telemetry
+  // label stays `answer:` (trackAccess=false would record nothing but label it `probe:`).
+  const hits = await searchHybrid(question, topK, true, filter, {
+    surface: "answer",
+    agent: process.env.NOX_AGENT_NAME,
+    deferAccess: true,
+  });
   return hits.map((h) => ({
     chunk_id: h.id ?? 0,
     file_path: h.source_file,
@@ -101,6 +116,10 @@ export async function retrieveContext(
     deduped.push(chunk);
     if (deduped.length >= topK) break;
   }
+
+  // Access is counted on the chunks returned, once each — not on the overfetch cut above.
+  const record = injectedSearch ? injectedRecorder : recordAccessForIds;
+  record?.(deduped.map((chunk) => chunk.chunk_id));
 
   // Assign markers 1-indexed.
   return deduped.map((chunk, idx) => ({

@@ -171,7 +171,7 @@ function logDedup(text: string, sourceFile: string, chunkType: string, reason: s
 function isDuplicateSync(text: string, sourceFile: string, chunkType: string): boolean {
   const words = text.split(/\s+/).filter((w) => w.length > 3).slice(0, 8);
   if (words.length < 3) return false;
-  const results = search(words.join(" "), 3);
+  const results = search(words.join(" "), 3, false);
   for (const result of results) {
     const resultWords = new Set(result.chunk_text.toLowerCase().split(/\s+/));
     const inputWords = text.toLowerCase().split(/\s+/).filter((w) => w.length > 2);
