@@ -3,7 +3,7 @@
 // Each leg used to call recordAccess on all of its own candidates before fusion: FTS limit*2,
 // dense limit*4, one FTS batch per expansion variant. A chunk in both legs got +2 and a candidate
 // the fusion dropped got +1, and `last_accessed_at` (read by salience recency) moved with them.
-// The ingest/consolidate duplicate lookups also counted.
+// The ingest/consolidate duplicate lookups also counted, and so did answer's topK overfetch.
 //
 // No provider: expansion is off, no embedding key and an empty vector index, so the dense leg
 // falls back to FTS at limit*4 — which is exactly the old double count on the top results and the
@@ -165,5 +165,52 @@ test("searchHybrid: the legs pass trackAccess=false and recordAccess runs once o
     assert.equal(args[2], "false", `leg ${m[0]}${args.join(", ")}) still tracks access`);
   }
   assert.equal([...body.matchAll(/recordAccess\(/g)].length, 1);
-  assert.match(body, /recordAccess\(getDb\(\), finalAccessIds\(final\), trackAccess\)/);
+  assert.match(body, /recordAccess\(getDb\(\), finalAccessIds\(final\), trackAccess && !caller\.deferAccess\)/);
+});
+
+// answer: retrieveContext asks searchHybrid for topK*2 and keeps topK. searchHybrid used to count
+// all topK*2 it returned; the cut half was counted without ever reaching the answer.
+function lastTelemetryAgent(): string | null {
+  const row = dbm.getDb().prepare("SELECT requesting_agent FROM search_telemetry ORDER BY rowid DESC LIMIT 1").get() as
+    { requesting_agent: string | null } | undefined;
+  return row?.requesting_agent ?? null;
+}
+
+test("answer retrieval: overfetches topK*2 but counts only the topK it keeps, once each", async () => {
+  const r = await import("../lib/answer/retrieval.js");
+  r.__setRawSearchForTests(null);
+  // Precondition, so the test can tell old from new: the overfetch really returns more than topK.
+  const pool = await s.searchHybrid("zebralote", 4, false, undefined, { surface: "cli" });
+  assert.ok(pool.length > 2, `overfetch returned ${pool.length}`);
+  const before = snapshot();
+  const kept = await r.retrieveContext("zebralote", 2);
+  const d = deltas(before, snapshot());
+  const keptIds = kept.map((c: { chunk_id: number }) => c.chunk_id);
+  assert.equal(keptIds.length, 2);
+  // searchHybrid returned 4 here (N = 12 chunks match); the old code counted all 4.
+  assert.deepEqual([...d.keys()].sort((a, b) => a - b), [...keptIds].sort((a, b) => a - b));
+  for (const id of keptIds) assert.equal(d.get(id), 1, `id ${id} counted ${d.get(id)} times`);
+  // deferAccess keeps the surface in telemetry; trackAccess=false would have written `probe:`.
+  assert.equal(lastTelemetryAgent(), "answer:unknown");
+});
+
+test("answer retrieval: an injected search records only through an injected recorder", async () => {
+  const r = await import("../lib/answer/retrieval.js");
+  const ids = [...snapshot().keys()].slice(0, 4);
+  const fixture = async () => ids.map((id, i) => ({ chunk_id: id, file_path: `f${i}.md`, content: `c${i}`, score: 10 - i }));
+  try {
+    // No recorder: fixture ids are real ids of this database, and nothing may be written to them.
+    r.__setRawSearchForTests(fixture);
+    const before = snapshot();
+    await r.retrieveContext("anything", 2);
+    assert.equal(deltas(before, snapshot()).size, 0);
+
+    // With a recorder: called once, with the kept ids only.
+    const calls: number[][] = [];
+    r.__setRawSearchForTests(fixture, (got: number[]) => { calls.push(got); });
+    await r.retrieveContext("anything", 2);
+    assert.deepEqual(calls, [ids.slice(0, 2)]);
+  } finally {
+    r.__setRawSearchForTests(null);
+  }
 });

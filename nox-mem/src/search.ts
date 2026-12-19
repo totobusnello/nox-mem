@@ -404,6 +404,14 @@ function recordAccess(
   ).run(ts, ...valid);
 }
 
+/**
+ * One access for each distinct id (missing ids skipped), for a caller that searched with
+ * `caller.deferAccess` and keeps only part of what searchHybrid returned.
+ */
+export function recordAccessForIds(ids: Array<number | undefined>): void {
+  recordAccess(getDb(), [...new Set(ids)], true);
+}
+
 /** The ids searchHybrid returns, each once, in order; results without an id are skipped. */
 function finalAccessIds(final: Array<{ id?: number }>): number[] {
   const seen = new Set<number>();
@@ -816,8 +824,14 @@ function rrfScore(rank: number, k = 60): number {
  *
  * The agent comes from the `X-Agent-Name` header (HTTP) or `NOX_AGENT_NAME`
  * (every surface).
+ *
+ * `deferAccess`: the caller cuts what `searchHybrid` returns and records access
+ * itself, only on what it delivers (`recordAccessForIds`). The telemetry label
+ * does not change: `trackAccess=false` would also leave `access_count` alone,
+ * but it would label the search `probe:`. Used by answer, which searches topK*2
+ * and keeps topK.
  */
-export type SearchCaller = { surface?: string; agent?: string | null };
+export type SearchCaller = { surface?: string; agent?: string | null; deferAccess?: boolean };
 export function telemetryCaller(caller: SearchCaller, trackAccess: boolean): string {
   const clean = (v: string | null | undefined, fallback: string): string => {
     const t = (v ?? "").trim().toLowerCase();
@@ -969,8 +983,9 @@ export async function searchHybrid(
   const dedupTrace: DedupTrace | undefined = tracePath ? { layers: [], final: [] } : undefined;
   const final = dedupe(preDedup, limit, dedupTrace);
 
-  // Once per search, only what is returned, each id once (skipped when trackAccess=false).
-  recordAccess(getDb(), finalAccessIds(final), trackAccess);
+  // Once per search, only what is returned, each id once (skipped when trackAccess=false, and when
+  // the caller cuts the results and records what it keeps itself: caller.deferAccess).
+  recordAccess(getDb(), finalAccessIds(final), trackAccess && !caller.deferAccess);
 
   const hasSemantic = final.some((r) => r.match_type === "semantic" || r.match_type === "hybrid");
   logTelemetry(query, variants.length, final.length, hasSemantic, Date.now() - t0, expansion.reason, final, telemetryCaller(caller, trackAccess));

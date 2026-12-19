@@ -16,6 +16,11 @@ with the changes that are not released yet.
   `trackAccess = false` (health checks, canaries) still writes nothing.
 - The duplicate lookups at ingest (`dedup.ts`, 2 calls) and in `consolidate` (1 call) no longer
   count access: they are not someone retrieving.
+- **`answer` counts access only on the `topK` chunks it keeps.** Its retrieval asks `searchHybrid`
+  for `topK × 2` to survive its own dedupe and keeps `topK`, so the cut half was counted without
+  reaching the answer. It now searches with `deferAccess` (new optional field of `SearchCaller`:
+  `searchHybrid` skips the access write but keeps the telemetry label, `answer:<agent>` and not
+  `probe:`) and records one access on each kept chunk through `recordAccessForIds`.
 - Unchanged: a direct `search()` call that returns its rows to a reader (CLI `--no-hybrid`,
   `reflect`'s FTS fallback) still counts what it returns.
 
