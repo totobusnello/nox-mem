@@ -1,5 +1,9 @@
 import Database from "better-sqlite3";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { calculateSalience, classifySalience } from "./salience.js";
+import { resolveRetention } from "./retention.js";
+import { workspaceRoot } from "./lib/workspace.js";
 
 /**
  * Section distribution for /api/health (Fase 1.7b-c).
@@ -54,9 +58,16 @@ export function getInitialImportance(chunkType: string): number {
  *   peripheral → working:  access_count >= 3
  *   working → core:        access_count >= 10 (importance condition removed — default is 0.5)
  *   working → peripheral:  access_count = 0 AND age > 30 days (stale)
- *   core → working:        access_count < 5 AND not accessed in 60 days
+ *   core → working:        access_count < 5 AND not accessed in 60 days; a NULL retention_days
+ *                          (cleared at promotion) gets back what ingestion gives the chunk: the
+ *                          `<!-- retention: ... -->` override in its source file under `workspace`,
+ *                          else the type table. Before, demotion left it NULL and a demoted chunk
+ *                          never decayed again.
  */
-export function evaluateTiers(db: Database.Database): { promoted: number; demoted: number; archiveCandidates: number } {
+export function evaluateTiers(
+  db: Database.Database,
+  workspace: string = workspaceRoot(),
+): { promoted: number; demoted: number; archiveCandidates: number } {
   const now = new Date().toISOString();
   let promoted = 0;
   let demoted = 0;
@@ -86,14 +97,32 @@ export function evaluateTiers(db: Database.Database): { promoted: number; demote
   `).run(now);
   demoted += r3.changes;
 
-  // core → working (stale: rarely accessed, last access > 60 days ago)
-  const r4 = db.prepare(`
-    UPDATE chunks SET tier = 'working', updated_at = ?
+  // core → working (stale: rarely accessed, last access > 60 days ago). Promotion cleared
+  // retention_days; give back what ingestion gives (source-file override, else type table).
+  const stale = db.prepare(`
+    SELECT id, chunk_type, retention_days, source_file FROM chunks
     WHERE tier = 'core'
       AND access_count < 5
       AND (last_accessed_at IS NULL OR last_accessed_at < datetime('now', '-60 days'))
-  `).run(now);
-  demoted += r4.changes;
+  `).all() as Array<{ id: number; chunk_type: string | null; retention_days: number | null; source_file: string | null }>;
+  const down = db.prepare("UPDATE chunks SET tier = 'working', retention_days = ?, updated_at = ? WHERE id = ?");
+  const sources = new Map<string, string | undefined>();
+  const sourceOf = (file: string | null): string | undefined => {
+    if (!file) return undefined;
+    if (!sources.has(file)) {
+      let content: string | undefined;
+      try { content = readFileSync(resolve(workspace, file), "utf8"); } catch { content = undefined; }
+      sources.set(file, content);
+    }
+    return sources.get(file);
+  };
+  db.transaction(() => {
+    for (const r of stale) {
+      const days = r.retention_days !== null ? r.retention_days : resolveRetention(r.chunk_type ?? "", sourceOf(r.source_file));
+      down.run(days, now, r.id);
+    }
+  })();
+  demoted += stale.length;
 
   // Fase 1.7b-a — count archive candidates (expired, non-core)
   // Does NOT delete yet — just reports visibility. Archive action comes in 1.7b-b+.
